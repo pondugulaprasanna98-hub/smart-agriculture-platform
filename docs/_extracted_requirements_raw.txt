@@ -1,0 +1,1410 @@
+
+TECHNICAL SOLUTION DOCUMENT
+AWS IoT Core — Smart Agriculture Monitoring Infrastructure
+West Maharashtra Agricultural IoT Platform
+Version 2.0  |  April 2026  |  CONFIDENTIAL
+
+Document Reference
+AGRI-IOT-AWS-TSD-001  Rev 2.0
+Revision Notes
+Multi-Tenant IoT Setup  |  Full D2C/C2D Telemetry  |  Image/Video Prediction Pipeline  |  Edge Processing per Device
+Prepared by
+TECHMOLOGICS / EVSTACKS Pvt Ltd
+Target Platform
+AWS IoT Core — ap-south-1 (Mumbai Region)
+Device Scope
+Agricultural Drones (Spray / Multispectral / Survey)  |  Weed Robots  |  Weather Stations  |  Soil Sensors
+Protocols Covered
+MQTT 3.1.1 (D2C / C2D)  |  HTTPS Presigned URL (Image / Video / Firmware)  |  AWS IoT Greengrass v2
+Classification
+Restricted — Government Bid Use
+
+1.  Executive Summary
+This Version 2.0 document extends the foundational AWS IoT Core architecture with four new technical dimensions required for production deployment.
+Multi-Tenant AWS IoT Core setup with per-tenant Thing isolation, certificate namespacing, topic namespace isolation, and resource tagging — enabling state government departments, district agencies, and private operators to share a single AWS endpoint without data leakage.
+Complete Device-to-Cloud (D2C) telemetry specifications for all six device sub-types derived from the IoT Capabilities Matrix, including spray tank metering, multispectral frame metadata, weed object boundaries, firmware version reporting, and connectivity type.
+Cloud-to-Device (C2D) command contracts covering operational control (spray, camera, weed enable), navigation (direction, altitude, KML boundary update), diagnostics, and firmware update orchestration via IoT Jobs.
+Image, video, and AI prediction pipeline supporting drone multispectral imagery uploads, selective video recording for critical field zones, weed machine camera frame uploads, NDVI computation, crop health classification, yield prediction, weed identification, and real-time auto-removal command generation.
+
+
+2.  Architecture Overview
+The platform is organised into six horizontal layers. Each layer has defined responsibilities and maps to specific AWS services.
+Layer
+Responsibility
+AWS Services
+L1 — Field Devices
+Sense, actuate, capture imagery, navigate autonomously
+Hardware (Drone, Robot, Station, Sensor)
+L2 — Connectivity
+Protocol bridging, LoRaWAN / NB-IoT gateway, edge buffering
+AWS IoT Greengrass v2, IoT Core for LoRaWAN
+L3 — IoT Core
+MQTT broker, device registry, shadow state, rules engine, OTA
+AWS IoT Core, IoT Device Defender
+L4 — Ingestion
+High-throughput stream buffer, fan-out to consumers
+Kinesis Data Streams, Kinesis Firehose
+L5 — Processing
+Parsing, enrichment, ML inference, advisory generation
+AWS Lambda, SageMaker, Step Functions
+L6 — Storage and Delivery
+Time-series storage, object store, alerting, dashboards
+Timestream, S3, SNS, SES, Pinpoint
+
+2.1  Device Family Summary
+Device Type
+Variants
+Connectivity
+Data Volume
+Protocol
+Agricultural Drone
+Spray / Multispectral / Survey
+Cellular 4G/5G direct
+High — 1 Hz telemetry + imagery
+MQTT D2C + HTTPS upload
+Weed Removal Robot
+Mechanical / Micro-spray / Thermal
+Cellular / NB-IoT
+Medium — 5 s telemetry + frame events
+MQTT D2C + HTTPS frame upload
+Weather Station
+Fixed all-parameter AWS
+LoRaWAN / GSM / Wi-Fi
+Low — 15 min readings
+MQTT via Greengrass Gateway
+Soil Sensor
+Distributed per field zone
+LoRaWAN / NB-IoT
+Low — 30 min readings
+MQTT via Greengrass Gateway
+
+
+3.  Multi-Tenant AWS IoT Core Architecture
+The West Maharashtra Smart Agriculture platform serves multiple tenants including state government agriculture departments, district-level agencies, private farm operators, and NGO partners. All tenants share a single AWS IoT Core endpoint while maintaining strict device and data isolation enforced at the certificate, policy, and topic namespace levels.
+3.1  Tenant Hierarchy
+Tenant Level
+AWS IoT Construct
+Isolation Mechanism
+Example
+Platform
+AWS Account + IoT Core endpoint
+Account-level — all tenants share endpoint, separate certificates
+ap-south-1 account
+Tenant
+Thing Group (static, per tenant)
+Group-level IoT Policy — certificate can only access things in its group
+TenantGrp_MahaAgriDept
+District
+Child Thing Group under Tenant
+Policy condition: aws:RequestTag/district must match certificate attribute
+TenantGrp_MahaAgriDept/Pune
+Farm
+Thing attribute on each device
+Attribute-based condition in IoT Policy resource ARN
+farm_id = FARM-PUN-042
+Device
+Thing + unique X.509 certificate
+Per-device certificate; policy variable restricts to own Thing name
+drone-PUN-ZN-A2-007
+3.2  Device Naming Convention
+All device Thing names follow a structured schema that embeds the tenant identifier, device type, district, zone, and serial number.
+Schema:  {tenant_id}-{device_type}-{district}-{zone}-{serial}
+
+Agriculture Drones
+mah-spray-PUN-ZNA2-007    Maha Agri Dept | Spray drone | Pune | Zone A2 | Unit 007
+mah-ms-PUN-ZNA2-008       Maha Agri Dept | Multispectral | Pune | Zone A2 | Unit 008
+mah-surv-NSK-ZNB1-003     Maha Agri Dept | Survey drone | Nashik | Zone B1 | Unit 003
+Other Device Types
+mah-weed-SAT-ZNC3-001     Maha Agri Dept | Weed robot | Satara | Zone C3 | Unit 001
+mah-wx-PUN-F04-001        Maha Agri Dept | Weather station | Pune | Farm 04 | Unit 001
+mah-soil-PUN-ZNA2-F04-012 Maha Agri Dept | Soil sensor | Pune | Zone A2 | Farm 04 | Unit 012
+priv-weed-NSK-ZNB1-001    Private Farm XYZ | Weed robot | Nashik | Zone B1 | Unit 001
+3.3  Mandatory Resource Tags
+Tag Key
+Value Pattern
+Applied To
+Purpose
+tenant_id
+mah_agri_dept / priv_farm_xyz
+Thing, Certificate, Policy
+Cost allocation and access scoping
+district
+pune / nashik / satara
+Thing
+Rules Engine routing and dashboard filtering
+device_type
+spray_drone / ms_drone / survey_drone / weed_robot / weather / soil
+Thing
+Device profile assignment
+farm_id
+FARM-PUN-042
+Thing
+Farm-level data isolation in Timestream
+zone_id
+ZN-A2
+Thing
+Agronomic zone grouping for advisories
+env
+prod / staging / dev
+All resources
+Environment separation
+3.4  Multi-Tenant Topic Namespace
+The global MQTT topic root embeds the tenant identifier as the second level. This provides complete namespace isolation at the broker level. Devices cannot subscribe to or publish in another tenant&apos;s topic space — enforced by the IoT Policy.
+Root pattern:  agri / {tenant_id} / {district} / {device_type} / {thing_name} / {stream}
+
+Maharashtra Agri Dept | Spray Drone | Pune:
+  agri/mah_agri_dept/pune/spray_drone/mah-spray-PUN-ZNA2-007/telemetry
+  agri/mah_agri_dept/pune/spray_drone/mah-spray-PUN-ZNA2-007/cmd/spray
+  agri/mah_agri_dept/pune/spray_drone/mah-spray-PUN-ZNA2-007/cmd/mission
+ 
+Private Farm Operator | Weed Robot | Nashik:
+  agri/priv_farm_xyz/nashik/weed_robot/priv-weed-NSK-ZNB1-001/telemetry
+  agri/priv_farm_xyz/nashik/weed_robot/priv-weed-NSK-ZNB1-001/cmd/weed
+3.5  Multi-Tenant IoT Policy — Key Rules
+Each device certificate carries the tenant_id as a principal tag. The IoT Policy uses the ${aws:PrincipalTag/tenant_id} policy variable to restrict publish and subscribe to the device&apos;s own tenant topic prefix. A Pune-tenant device cannot publish to or read Nashik-tenant topics even if it guesses the topic string.
+Policy connect condition:  ThingTypeName must match device class. ThingName must begin with the tenant_id prefix from the certificate tag.
+Policy publish condition:  Resource ARN contains ${aws:PrincipalTag/tenant_id} and ${iot:Connection.Thing.ThingName}. Device can only publish to its own topics.
+Policy subscribe condition:  Resource ARN scoped to cmd/ subtopics for the device&apos;s own Thing name only. No wildcard subscriptions across tenant boundaries are permitted.
+3.6  Fleet Provisioning — Multi-Tenant Template
+All new devices self-register on first cellular or gateway connection using AWS IoT Fleet Provisioning. The template generates the Thing name from the tenant_id + device_type + district + serial parameters. A pre-provisioning Lambda validates the device serial against the tenant&apos;s device registry in DynamoDB before any certificate is issued.
+Provisioning Parameter
+Source
+Example Value
+TenantId
+Embedded in device firmware at manufacture
+mah_agri_dept
+SerialNumber
+Device hardware serial
+EVDRONE-MH-007
+DeviceVariant
+Firmware config: spray / ms / survey / weed / weather / soil
+spray
+District
+Factory-programmed or set on first cloud touch
+pune
+FarmId
+Provisioned during field deployment via mobile app
+FARM-PUN-042
+
+
+4.  AWS IoT Core — Thing Setup and Device Profiles
+This section specifies the IoT Core Thing configuration, certificate strategy, and device shadow profile for each device sub-type.
+4.1  Spray Drone
+Thing Type
+AgriDrone_Spray
+Certificate
+X.509 per device — Fleet Provisioning with claim certificate in firmware secure element (ATECC608)
+MQTT Client ID
+${tenant_id}-spray-${district}-${zone_id}-${serial}
+Transport
+MQTT 3.1.1 over TLS 1.3 | Port 8883 | Cellular 4G/5G direct
+Keep-Alive
+60 seconds — suits 4G round-trip time
+Clean Session
+false — queued spray and recall commands survive brief cellular dropout
+QoS Telemetry
+0 (1 Hz publish, bandwidth-efficient, fire-and-forget)
+QoS Commands
+1 (delivery guaranteed, device acknowledges)
+Named Shadows
+battery  |  mission  |  spray-config
+OTA Strategy
+IoT Jobs — ArduPilot firmware binary downloaded via HTTPS presigned S3 URL
+4.2  Multispectral Camera Drone
+Thing Type
+AgriDrone_MS
+Certificate
+X.509 per device — Fleet Provisioning
+Named Shadows
+battery  |  mission  |  camera-config (gain, exposure, band-selection, selective-zone list)
+Image Upload
+HTTPS presigned S3 PUT — never via MQTT. Triggered on mission-complete event.
+Video Segments
+HTTPS multipart POST to S3 for critical zone 10-second clips (selective recording only)
+OTA Strategy
+IoT Jobs — camera firmware and ONNX band-analysis model via HTTPS presigned download
+4.3  Survey Drone
+Thing Type
+AgriDrone_Survey
+Key Attribute
+gsd_cm_px — ground sample distance (e.g. 1.5 cm/pixel) determines image routing priority
+Named Shadows
+battery  |  mission  |  survey-config (GSD target, overlap percentage, flight altitude)
+Map Upload
+HTTPS presigned S3 PUT — GeoTIFF orthomosaic, KML flight log, GPS-tagged JPEG batch
+OTA Strategy
+IoT Jobs — firmware and photogrammetry config updates
+4.4  Weed Removal Robot
+Thing Type
+WeedRobot
+Certificate
+X.509 per device — NB-IoT delivery via Greengrass Gateway MQTT connector
+Transport
+NB-IoT to Greengrass Gateway, then MQTT to IoT Core. Profile transport = DEFAULT.
+Named Shadows
+battery  |  operation (mode, zone, row)  |  fw-status (current vs target firmware version)
+Frame Upload
+HTTPS presigned S3 PUT — triggered per weed detection event, not continuous recording
+OTA Strategy
+IoT Jobs via Greengrass OTA Coordinator — ONNX weed detection model + robot firmware
+Log Archive
+On operator request: device generates compressed archive, uploads via presigned S3 PUT, returns S3 key
+4.5  Weather Monitoring Station
+Thing Type
+WeatherStation
+Certificate
+Greengrass Gateway holds the certificate. Station identified by Thing name within the gateway connection.
+Connectivity
+LoRaWAN via ChirpStack + Greengrass bridge, or GSM/cellular depending on site availability
+Transport
+DEFAULT — Greengrass manages MQTT connection to IoT Core on behalf of the station
+Named Shadows
+config (sampling frequency, network config, calibration)  |  fw-status
+C2D Delivery
+Shadow desired state updated from cloud; Greengrass delivers to station on next uplink window
+4.6  Soil Sensor Node
+Thing Type
+SoilSensor
+Certificate
+Greengrass Gateway certificate. Sensor identified by DevEUI (LoRaWAN) or IMEI (NB-IoT).
+Connectivity
+LoRaWAN or NB-IoT — field-configured at deployment time
+Named Shadows
+config (sampling interval, active depths, calibration offsets)  |  fw-status
+OTA Strategy
+Greengrass OTA Coordinator delivers firmware over local BLE or serial to the sensor
+
+
+5.  Device-to-Cloud (D2C) Telemetry — All Device Types
+All devices publish flat JSON payloads to their tenant-scoped MQTT topics. Flat key structure is mandatory — nested JSON objects are not stored as individual time-series keys by AWS IoT Core Rules Engine SQL or Amazon Timestream, so all fields are top-level.
+5.1  Common Drone Keys — All Drone Variants
+These keys are published by every drone variant on the base telemetry topic at 1 Hz during active flight.
+Topic:  agri/{tenant_id}/{district}/{drone_type}/{thing_name}/telemetry    |    QoS: 0    |    Interval: 1 Hz
+Key
+Type
+Description
+ts
+Long
+Epoch milliseconds — Timestream partition key
+seq
+Long
+Monotonic sequence — detect gaps on Kinesis consumer
+tenant_id
+String
+Echo for Rules Engine routing and Timestream dimension
+drone_variant
+String
+spray | multispectral | survey
+lat
+Double
+WGS84 latitude — decimal degrees
+lon
+Double
+WGS84 longitude — decimal degrees
+alt_m
+Double
+Altitude metres above ground level
+hdg_deg
+Double
+Heading 0–360 degrees
+spd_ms
+Double
+Ground speed metres per second
+bat_pct
+Long
+Battery percentage 0–100 — primary alarm key
+bat_v
+Double
+Pack voltage in Volts
+bat_a
+Double
+Current draw in Amps
+bat_temp_c
+Double
+Cell temperature degrees Celsius
+bat_cycles
+Long
+Charge cycle count — maintenance trigger above 500
+wind_spd_kph
+Double
+Onboard anemometer — flying condition assessment
+wind_dir_deg
+Double
+Wind direction 0–360 degrees
+temp_c
+Double
+Ambient temperature for flying condition check
+flight_mode
+String
+AUTO_MISSION | RTL | LOITER | LAND | MANUAL
+mission_wp
+Long
+Current waypoint index in active mission
+rssi_dbm
+Long
+Cellular signal strength dBm
+fw_version
+String
+Reported firmware version — OTA diff check
+5.2  Spray Drone — Additional Telemetry Keys
+These keys are merged into the single JSON payload alongside common drone keys.
+Key
+Type
+Description
+spray_on
+Boolean
+Spray pump active flag
+spray_tank_init_l
+Double
+Initial tank load quantity at mission start in litres
+spray_tank_rem_l
+Double
+Remaining quantity in litres — low-tank alarm key
+spray_consumed_l
+Double
+Consumed quantity this mission session in litres
+spray_flow_lph
+Double
+Actual flow rate litres per hour
+spray_nozzle_ok
+Boolean
+Nozzle blockage detection — false triggers maintenance alert
+spray_substance
+String
+Substance tag for regulatory compliance log
+Derived metric computed by Lambda consumer (not published by drone):  eta_empty_min = (spray_tank_rem_l / spray_flow_lph) x 60.  This predicts the time to complete the available spray quantity and alerts the operator to prepare a refill.
+5.3  Multispectral Camera Drone — Additional Telemetry Keys
+Camera status keys merged with common drone keys on base telemetry topic.
+Key
+Type
+Description
+cam_on
+Boolean
+Camera powered and initialised
+cam_recording
+Boolean
+Active recording — false in selective mode when not over critical zone
+cam_fps
+Long
+Frames per second — 5 fps standard, 10 fps on critical zones
+cam_band_active
+String
+Active spectral bands: RGB, NIR, RE, G, R — comma-separated
+cam_gain
+Double
+Camera gain setting
+cam_exposure_us
+Long
+Exposure time in microseconds
+frame_count
+Long
+Total frames captured this mission
+frames_uploaded
+Long
+Thumbnails already pushed to S3 — progress tracking
+zone_in_focus
+String
+Current field zone identifier being imaged
+critical_zone
+Boolean
+True when selective recording is active in a critical zone
+Frame analysis events are published on a separate topic per capture event:  agri/{tenant}/{district}/ms_drone/{thing_name}/events/frame-analysis
+Frame event payload fields:  frame_id, ts, lat, lon, analysis_type (HEALTH | DAMAGE | NDVI | NDWI | YIELD), boundary_wkt (polygon in field coordinates), s3_key (S3 object key after upload).
+5.4  Survey Drone — Additional Telemetry Keys
+Key
+Type
+Description
+gsd_cm_px
+Double
+Ground sample distance cm per pixel — resolution indicator
+overlap_pct
+Long
+Image overlap percentage for photogrammetry quality
+images_captured
+Long
+Total images taken this mission
+coverage_ha
+Double
+Field area covered so far in hectares
+total_area_ha
+Double
+Planned mission total area in hectares
+kml_log_key
+String
+S3 key for live-updated KML flight log file
+5.5  Weather Monitoring Station — Telemetry
+Topic:  agri/{tenant_id}/{district}/weather/{thing_name}/telemetry    |    QoS: 1    |    Interval: every 15 minutes    |    Via Greengrass Gateway
+Key
+Type
+Description
+ts
+Long
+Epoch milliseconds
+tenant_id
+String
+Tenant identifier — Timestream dimension
+temp_c
+Double
+Air temperature degrees Celsius
+humidity_pct
+Double
+Relative humidity percentage
+rainfall_mm
+Double
+Rainfall accumulation in millimetres
+wind_spd_kph
+Double
+Wind speed kilometres per hour — extreme alarm key
+wind_dir_deg
+Double
+Wind direction 0–360 degrees
+solar_wm2
+Double
+Solar irradiance Watts per square metre
+pressure_hpa
+Double
+Barometric pressure hPa
+battery_v
+Double
+Station battery voltage
+connectivity
+String
+Network type reported by device: LoRaWAN | GSM | WiFi
+fw_version
+String
+Installed firmware version
+fw_checksum
+String
+SHA-256 checksum of installed firmware
+fw_last_updated
+String
+Date of last successful firmware update ISO-8601
+5.6  Soil Sensor — Telemetry
+Topic:  agri/{tenant_id}/{district}/soil/{thing_name}/telemetry    |    QoS: 1    |    Interval: every 30 minutes    |    Via Greengrass Gateway
+Key
+Type
+Description
+ts
+Long
+Epoch milliseconds
+tenant_id
+String
+Tenant identifier
+zone_id
+String
+Field zone identifier
+depth_cm
+Long
+Measurement depth — 10, 20, or 40 cm
+moisture_pct
+Double
+Volumetric soil moisture percentage — irrigation alarm key
+temp_c
+Double
+Soil temperature degrees Celsius
+ph
+Double
+Soil pH value
+nitrogen_mgl
+Double
+Nitrogen concentration mg per litre
+phosphorus_mgl
+Double
+Phosphorus concentration mg per litre
+potassium_mgl
+Double
+Potassium concentration mg per litre
+ec_ms_cm
+Double
+Electrical conductivity mS per cm — salinity indicator
+battery_mv
+Long
+Sensor battery in millivolts
+connectivity
+String
+LoRaWAN | NB-IoT
+fw_version
+String
+Installed firmware version
+fw_checksum
+String
+SHA-256 checksum
+fw_last_updated
+String
+Date of last firmware update
+5.7  Weed Removal Robot — Telemetry
+Topic:  agri/{tenant_id}/{district}/weed_robot/{thing_name}/telemetry    |    QoS: 0    |    Interval: 5 seconds (SCANNING/WEEDING) or 30 seconds (IDLE)
+Key
+Type
+Description
+ts
+Long
+Epoch milliseconds
+tenant_id
+String
+Tenant identifier
+lat / lon
+Double
+Position — WGS84 decimal degrees
+op_mode
+String
+IDLE | SCANNING | WEEDING | OBSTACLE | RTB | FAULT
+nav_mode
+String
+AUTO | SEMI_AUTO | MANUAL
+row_index
+Long
+Current crop row being processed
+zone_id
+String
+Active field zone
+cam_frame_stored
+Boolean
+Camera frame captured and queued for upload
+cam_frame_s3_key
+String
+S3 object key populated after successful upload
+weed_detected
+Boolean
+AI inference active detection flag — primary trigger
+weed_count_session
+Long
+Weeds removed in current mission session
+weed_obj_count
+Long
+Number of weed objects visible in current camera frame
+weed_obj_density
+Double
+Weeds per square metre in current zone
+weed_obj_height_cm
+Double
+Height of tallest detected weed in frame — centimetres
+weed_boundary_wkt
+String
+WKT MULTIPOLYGON of detected weed object boundaries
+removal_method
+String
+MECHANICAL | MICRO_SPRAY | THERMAL
+bat_pct
+Long
+Battery percentage 0–100
+bat_v
+Double
+Pack voltage
+obs_detected
+Boolean
+Obstacle sensor active flag — critical alarm trigger
+obs_distance_cm
+Long
+Distance to nearest obstacle in centimetres
+obs_type
+String
+PERSON | ANIMAL | EQUIPMENT | UNKNOWN | NONE
+motor_temp_c
+Double
+Drive motor temperature degrees Celsius
+blade_rpm
+Long
+Cutting blade RPM — blade fault alarm key
+rssi_dbm
+Long
+NB-IoT signal strength dBm
+ecl_level
+Long
+NB-IoT Enhanced Coverage Level 0 / 1 / 2 — link quality
+fw_version
+String
+Installed firmware version
+fw_checksum
+String
+SHA-256 checksum of installed firmware
+
+
+6.  Cloud-to-Device (C2D) Commands — All Device Types
+Commands are delivered via MQTT QoS 1 with Retain=true for stateful commands, or via Device Shadow desired state for configuration updates. The retain flag ensures the device receives the most recent command immediately on reconnect after a connectivity dropout.
+6.1  Spray Drone — Commands
+Command
+Delivery
+Key Parameters
+Device Response
+Spray on / off
+cmd/spray  |  MQTT QoS 1  |  Retained
+spray_on, flow_lph, substance, nozzle_width_m, enabled
+Telemetry: spray_on updated within 2 seconds
+Change direction
+cmd/mission  |  MQTT QoS 1
+action: SET_HEADING, hdg_deg
+Telemetry: hdg_deg updated
+Change altitude
+cmd/mission  |  MQTT QoS 1
+action: SET_ALTITUDE, alt_m
+Telemetry: alt_m updated
+Update KML boundary
+Device Shadow desired: mission, wp_url field
+wp_url: presigned S3 GET URL for KML or GeoJSON mission file
+Shadow reported: wp_loaded=true, wp_count
+Get drone diagnostics
+RPC get_diagnostics  |  Two-way  |  8 s timeout
+include_motor_data: bool
+Response: motor temps, ESC voltages, vibration levels, GPS accuracy
+Recall (return to home)
+cmd/recall  |  MQTT QoS 1  |  Retained
+reason, priority
+Telemetry: flight_mode = RTL within 5 seconds
+6.2  Multispectral Drone — Commands
+Command
+Delivery
+Key Parameters
+Device Response
+Camera on / off
+cmd/camera  |  MQTT QoS 1  |  Retained
+cam_on: bool
+Telemetry: cam_on updated within 1 second
+Set capture function
+Device Shadow desired: camera-config
+function: HEALTH | DAMAGE | NDVI | NDWI | YIELD; band_select: string
+Shadow reported: active function and band configuration
+Selective recording enable
+cmd/camera  |  MQTT QoS 1
+selective_mode: bool, critical_zone_ids: array of zone strings
+Telemetry: cam_recording toggled on zone entry and exit
+Change altitude
+cmd/mission  |  MQTT QoS 1
+action: SET_ALTITUDE, alt_m (affects ground sample distance)
+Telemetry: alt_m updated
+Update KML boundary
+Device Shadow desired: mission, wp_url
+wp_url: presigned S3 GET URL for KML flight boundary
+Shadow reported: wp_loaded=true
+Recall
+cmd/recall  |  MQTT QoS 1  |  Retained
+reason, priority
+flight_mode = RTL
+6.3  Survey Drone — Commands
+Command
+Delivery
+Key Parameters
+Notes
+Load survey mission (KML)
+Device Shadow desired: mission, wp_url
+wp_url: presigned S3 GET URL for KML flight plan
+Flight plan generated by GIS tool, uploaded by operator
+Set GSD / resolution
+Device Shadow desired: survey-config
+gsd_cm_px, overlap_pct, alt_m
+Drone adjusts flight altitude to achieve target GSD
+Recall
+cmd/recall  |  MQTT QoS 1  |  Retained
+reason, priority
+Standard return-to-home — same as other variants
+Get diagnostics
+RPC get_diagnostics  |  Two-way
+include_image_stats: bool
+Returns: storage used, images captured, coverage percentage
+6.4  Weather Station — Commands
+Command
+Delivery
+Key Parameters
+Notes
+Set data send frequency
+Device Shadow desired: config
+sampling_interval_min: integer 1–60
+Station reads on next uplink. Greengrass delivers to station.
+Get weather info (on-demand poll)
+RPC get_weather  |  Two-way  |  30 s timeout
+include_raw_adc: bool
+Responds with current reading snapshot outside regular interval
+Get diagnostics data
+RPC get_diagnostics  |  Two-way
+include_sensor_status: bool
+Returns all sensor health flags, battery level, RSSI
+Set network configuration
+Device Shadow desired: config
+connectivity: LoRaWAN | GSM | WiFi, lora_dr: int
+Delivered with reboot_after=true; station reboots to apply
+Firmware update
+IoT Jobs OTA via Greengrass
+fw_version, fw_url (presigned S3 GET), fw_checksum
+Greengrass OTA Coordinator manages download and flash
+6.5  Soil Sensor — Commands
+Command
+Delivery
+Key Parameters
+Notes
+Set data send frequency
+Device Shadow desired: config
+sampling_interval_min: integer 10–1440
+Sensor reads on next wake cycle
+Get sensor info (on-demand)
+RPC get_sensor_info  |  Two-way  |  60 s timeout
+include_raw_adc: bool
+Responds with current readings and calibration status
+Get diagnostics
+RPC get_diagnostics  |  Two-way
+include_history: bool (last 24 hours)
+Returns battery trend, reading stability, connectivity stats
+Set network configuration
+Device Shadow desired: config
+connectivity: LoRaWAN | NB-IoT, sampling_depths_cm: array
+Active measurement depths adjustable per crop growth stage
+Firmware update
+IoT Jobs OTA via Greengrass
+fw_version, fw_url, fw_checksum
+Greengrass delivers over local BLE or serial connection
+6.6  Weed Removal Robot — Commands
+Command
+Delivery
+Key Parameters
+Device Action
+Weed enable / disable
+cmd/weed  |  MQTT QoS 1  |  Retained
+weed_enable: bool, method: MECHANICAL | MICRO_SPRAY | THERMAL
+Robot activates or deactivates removal mechanism immediately
+Machine directional change
+cmd/navigate  |  MQTT QoS 1
+action: SET_HEADING | NEXT_ROW | RETURN_ROW, value
+Robot adjusts path within current zone boundary
+Start mission
+cmd/start  |  MQTT QoS 1
+mission_id, zone_id, nav_mode, row_start
+Robot arms motors and begins scanning from specified row
+Stop (hold position)
+cmd/stop  |  MQTT QoS 1  |  Retained
+reason, save_position: bool
+Immediate motor halt. Saves resume position to client attribute.
+Recall (return to base)
+cmd/recall  |  MQTT QoS 1  |  Retained
+reason, priority
+Robot navigates to home_lat / home_lon from shared attributes
+Get configuration
+RPC get_config  |  Two-way  |  8 s timeout
+(no parameters required)
+Returns all current shared attribute values loaded on device
+Firmware update
+IoT Jobs OTA via Greengrass
+fw_version, fw_url, fw_checksum
+Downloads ONNX model and robot firmware; flashes and reboots
+Get detailed logs
+RPC get_logs  |  Two-way  |  30 s timeout
+log_hours: integer 1–72
+Device compresses logs, uploads via presigned S3 PUT, returns S3 key
+
+
+7.  Image and Video Upload — HTTPS Presigned URL Pipeline
+AWS IoT Core enforces a 128 KB message size limit on MQTT. All image, video, and large file payloads bypass the MQTT broker entirely and use HTTPS presigned Amazon S3 URLs. The device never receives long-lived AWS credentials — only a time-limited, tenant-scoped URL generated by a Lambda function on demand.
+7.1  Upload Catalogue by Device
+Device
+Trigger
+File Type
+Typical Size
+S3 Prefix
+Prediction Triggered
+Spray Drone
+Mission complete
+KML path log, GPS track
+Under 1 MB
+missions/{tenant}/spray/
+Path audit only — no ML prediction
+MS Drone
+Every 10 waypoints
+JPEG thumbnail batch (80 KB each)
+Under 5 MB per batch
+imagery/{tenant}/ms/thumbnails/
+Inline crop health preview
+MS Drone
+Mission complete
+GeoTIFF raw multispectral
+50–150 MB
+imagery/{tenant}/ms/raw/
+NDVI, NDWI, Crop Health, Yield Prediction
+MS Drone
+Critical zone entry
+H.264 MP4 video segments (10 s clips)
+5–20 MB per clip
+imagery/{tenant}/ms/video/
+Crop damage assessment via Rekognition
+Survey Drone
+Mission complete
+JPEG batch and GeoTIFF orthomosaic
+200–800 MB
+imagery/{tenant}/survey/raw/
+Orthomosaic generation, GPS tagging, KML export
+Weed Robot
+Per weed detection event
+JPEG frame with boundary overlay
+100–300 KB
+weed-frames/{tenant}/
+Weed identification, density map update, auto-removal trigger
+Weed Robot
+On operator request
+Compressed log archive tar.gz
+1–10 MB
+device-logs/{tenant}/weedbot/
+Audit trail — no ML
+7.2  Standard Presigned Upload Flow
+Step 1 — Device publishes upload-request via MQTT QoS 1:
+Topic:  agri/{tenant_id}/{district}/{device_type}/{thing_name}/events/upload-request
+Payload fields:  file_type, file_size_mb, mission_id, capture_ts, frame_count (for imagery), tenant_id, zone_id.
+
+Step 2 — IoT Rules Engine routes to Lambda (GeneratePresignedURL):
+Rules Engine SQL selects all upload-request events using wildcard topic agri/+/+/+/+/events/upload-request
+Lambda validates mission_id in DynamoDB (tenant-scoped table)
+Lambda validates that the requesting device&apos;s certificate tenant_id tag matches the tenant_id in the payload — prevents cross-tenant URL abuse
+Lambda calls S3 generate_presigned_url with the tenant-scoped S3 key, 1-hour expiry, and correct ContentType
+Lambda publishes the presigned URL back to the device:  agri/{tenant_id}/{district}/{device_type}/{thing_name}/cmd/upload-url
+
+Step 3 — Device uploads directly to S3 via HTTPS PUT using the presigned URL. No AWS credentials needed on the device.
+
+Step 4 — S3 ObjectCreated event triggers EventBridge rule, which starts the AgriPredictionPipeline Step Functions state machine with the S3 key, tenant_id, thing_name, mission_id, and file_type as inputs.
+7.3  S3 Bucket Structure
+S3 Prefix
+Content
+Lifecycle
+imagery/{tenant}/ms/raw/{mission_id}/
+Raw GeoTIFF multispectral files from MS drone
+Retain 1 year — input to NDVI pipeline
+imagery/{tenant}/ms/thumbnails/{mission_id}/
+Compressed JPEG thumbnails for in-flight dashboard preview
+Retain 90 days
+imagery/{tenant}/ms/processed/{mission_id}/
+NDVI raster, crop health overlays, yield heatmaps from SageMaker
+Retain 3 years
+imagery/{tenant}/ms/video/{mission_id}/{zone_id}/
+H.264 MP4 critical zone video segments
+Retain 6 months
+imagery/{tenant}/survey/raw/{mission_id}/
+JPEG orthomosaic batch and GPS-tagged images from survey drone
+Retain 1 year
+imagery/{tenant}/survey/processed/{mission_id}/
+GeoTIFF orthomosaic, KML export from OpenDroneMap
+Retain 3 years
+weed-frames/{tenant}/{thing_name}/
+JPEG frames per weed detection event
+Retain 180 days
+missions/{tenant}/{thing_name}/{mission_id}/
+KML flight plans, GeoJSON waypoint files
+Retain 1 year
+firmware/{tenant}/models/
+ONNX weed detection models for OTA to robots
+Current version always retained
+device-logs/{tenant}/{thing_name}/
+Compressed log archives from weed robots on operator request
+Retain 90 days
+7.4  Selective Video Recording — Multispectral Drone
+The multispectral drone does not record video continuously. The cloud sets selective_mode=true in the camera-config Device Shadow along with a list of critical zone IDs. The drone evaluates its current position against the critical zone polygons loaded from the KML mission file and activates the camera only when it enters a critical zone.
+Cloud sets camera-config shadow desired state:  selective_mode=true, critical_zone_ids=[&apos;ZN-A2-CRIT&apos;, &apos;ZN-B1-CRIT&apos;], clip_duration_s=10
+Drone evaluates lat/lon against critical_zone_ids polygon list on-device using the loaded KML boundary
+On zone entry: cam_recording=true, captures 10-second H.264 MP4 segment, publishes telemetry: critical_zone=true, zone_in_focus=&apos;ZN-A2-CRIT&apos;
+On segment complete: publishes upload-request event with file_type=&apos;VIDEO_SEGMENT&apos;
+Lambda returns presigned S3 PUT URL for the video clip
+On zone exit: cam_recording=false, telemetry: critical_zone=false
+This approach saves 80–90% of video storage and processing cost compared to always-on recording.
+
+
+8.  AI Prediction Pipeline — Per Device Type
+Every image and video upload triggers an automated AI prediction pipeline built on AWS Step Functions, SageMaker real-time endpoints, and Amazon Rekognition. Prediction outputs are written back to IoT Core as device server-side attributes and surfaced on dashboards and farmer mobile alerts.
+8.1  Prediction Catalogue
+Device
+Prediction
+AWS Service
+Input
+Output Written to IoT Core
+Spray Drone
+Battery power prediction (time remaining)
+Lambda formula-based
+bat_pct, bat_a, flight_elapsed_s
+Server attribute: bat_eta_min
+Spray Drone
+Weather flying condition check
+Lambda + external weather API
+wind_spd_kph, temp_c, humidity_pct
+Server attribute: flying_safe (bool), flying_risk (string)
+Spray Drone
+Time to complete spray quantity
+Lambda
+spray_tank_rem_l, spray_flow_lph, area_rem_ha
+Server attribute: spray_eta_min
+MS Drone
+NDVI and NDWI index computation
+SageMaker + Lambda
+GeoTIFF with NIR, Red, Green bands
+NDVI raster on S3; server attributes: ndvi_avg, ndwi_avg
+MS Drone
+Crop health classification
+SageMaker ResNet-50 endpoint
+NDVI raster
+Server attributes: health_class, stress_area_ha, confidence_pct
+MS Drone
+Crop damage assessment and value
+SageMaker Object Detection + Rekognition
+Multispectral and RGB video frames
+Server attributes: damage_pct, damage_area_ha, damage_severity, damage_value_inr
+MS Drone
+Yield prediction
+SageMaker XGBoost regression
+NDVI time-series + soil NPK + 30-day weather
+Server attributes: yield_est_t_ha, yield_confidence_pct
+Survey Drone
+Field orthomosaic and GPS map
+OpenDroneMap on EC2 Spot
+JPEG batch with GPS tags
+GeoTIFF on S3 processed prefix; KML export link
+Weed Robot
+Weed species identification
+SageMaker ONNX endpoint
+JPEG frame (100–300 KB)
+Server attributes: weed_species, weed_confidence_pct
+Weed Robot
+Weed density map update
+Lambda spatial aggregation
+weed_boundary_wkt per frame + GPS location
+DynamoDB zone heatmap updated; server attribute: weed_density_pm2
+Weed Robot
+Automatic removal trigger
+Lambda rules evaluation
+weed_detected=true AND density above threshold
+C2D command published: cmd/weed with weed_enable=true and target bbox
+Weather Station
+Flying condition advisory for drones
+Lambda + Forecast API
+wind_spd_kph, temp_c, humidity_pct, rainfall_mm
+SNS alert to all drone operators in tenant district if conditions are unsafe
+Soil Sensor
+Irrigation volume and timing advisory
+Lambda + Timestream 7-day query
+Moisture trend + rainfall forecast + crop_type attribute
+Server attribute: irrigation_volume_l, irrigation_time; SMS advisory to farmer
+8.2  Step Functions — AgriPredictionPipeline State Machine
+A single Step Functions state machine handles all post-upload prediction tasks. EventBridge triggers it on every S3 ObjectCreated event in the agri-imagery bucket. The state machine fans out parallel tasks based on the file_type metadata.
+State 1 — RouteByFileType (Choice state)
+MULTISPECTRAL_RAW  →  parallel branch: NDVIBandSeparation and ThumbnailGeneration
+VIDEO_SEGMENT  →  CropDamageRekognition
+SURVEY_BATCH  →  OpenDroneMapEC2Job (Spot instance)
+WEED_FRAME  →  WeedIdentificationSageMaker
+State 2a — NDVIBandSeparation (Lambda)
+Extracts NIR, Red, and Green bands from the uploaded GeoTIFF
+Computes NDVI = (NIR - Red) / (NIR + Red) and NDWI = (Green - NIR) / (Green + NIR)
+Writes NDVI raster to S3:  processed/{mission_id}/ndvi.tif
+State 2b — CropHealthClassification (SageMaker real-time endpoint)
+Input: NDVI raster
+Model: ResNet-50 fine-tuned on Maharashtra crop field imagery
+Output: health_class (HEALTHY | MODERATE | STRESSED | SEVERE), stress_area_ha, confidence_pct
+State 3 — YieldPrediction (SageMaker async inference)
+Input: NDVI value + soil NPK readings from Timestream 30-day aggregation + weather 30-day average
+Model: XGBoost regression trained on historical district yield data
+Output: yield_est_t_ha and confidence_pct
+State 4 — WriteIoTCoreAttributes (Lambda)
+Calls IoT Core REST API to write server-side attributes on the device Thing:  ndvi_avg, ndwi_avg, damage_pct, yield_est_t_ha, health_class
+State 5 — NotifyStakeholders (Lambda + SNS + Pinpoint)
+Push notification to district officer mobile app with crop health summary
+SMS advisory to farmer in Marathi via Amazon Pinpoint with irrigation recommendation
+8.3  Weed Identification and Auto-Removal Flow
+The weed robot AI pipeline operates on individual camera frames and produces real-time removal commands. The complete flow from frame capture to removal command is designed to complete within 3–5 seconds.
+Robot captures camera frame when weed_detected threshold is crossed on-device
+Robot publishes telemetry: cam_frame_stored=true, weed_detected=true, weed_boundary_wkt=detected polygon
+IoT Rules Engine routes to WeedFrameUploadTrigger Lambda — generates presigned S3 PUT URL for the JPEG frame
+Lambda publishes presigned URL to robot via cmd/upload-url topic
+Robot uploads JPEG frame (~200 KB) via HTTPS in under 2 seconds on cellular
+S3 ObjectCreated event starts WeedIdentificationPipeline Step Functions
+SageMaker ONNX endpoint identifies weed species, bounding box, confidence score, density per square metre, and height
+DensityMapUpdate Lambda aggregates detection to the zone DynamoDB heatmap and updates device server attributes: weed_species, weed_density_pm2
+If weed_density_pm2 exceeds the configured threshold AND the shared attribute weed_auto_remove=true: Lambda publishes C2D auto-removal command on cmd/weed with weed_enable=true and the target bounding box coordinates
+Robot executes removal and reports: weed_count_session incremented, op_mode=WEEDING
+
+
+9.  Edge Processing — AWS IoT Greengrass v2
+AWS IoT Greengrass v2 runs on a Linux-based gateway (ARM SBC or industrial PC) deployed at each district operations center. It bridges LoRaWAN and NB-IoT sensors to IoT Core, runs local ML inference, evaluates alarms without a cloud round-trip, and buffers telemetry during WAN outages.
+Greengrass Component
+Device Served
+Processing Function
+Latency Benefit
+DroneMetrics
+Spray and MS Drone
+Computes bat_eta_min and spray_eta_min locally from latest telemetry. Publishes result to local MQTT broker immediately.
+Sub-second decision vs 2–3 s cloud round-trip
+WeatherEdgeEval
+All drones in district
+Reads local weather station telemetry on Greengrass message bus. Evaluates wind greater than 40 km/h or rain detected and broadcasts UNSAFE_TO_FLY to all active drone thing_names on local broker.
+District-wide flying ban in under 500 ms — protects against sudden squalls
+CameraZoneFilter
+MS Drone
+Evaluates drone lat/lon against critical_zone_ids polygons from loaded KML. Sends camera selective_mode=true only on zone entry.
+Saves 80–90% video storage vs always-on recording
+ImageProcessor
+MS Drone
+Compresses raw camera frames to JPEG thumbnails (80 KB) before HTTPS upload. Uses OpenCV on Greengrass.
+Reduces S3 PUT bandwidth by 95% for in-flight preview stream
+WeedML
+Weed Robot
+Runs SageMaker Neo-compiled ONNX weed detection model locally. Inference under 100 ms per frame. Publishes weed detection result and removal command to local MQTT without cloud involvement.
+Zero cloud latency — robot acts in under 200 ms vs over 2 s cloud round-trip
+WeedAutoRemove
+Weed Robot
+If local inference confidence is above 0.85 AND weed_auto_remove shared attribute is true: publishes cmd/weed to local broker immediately.
+Real-time removal without WAN dependency
+LocalAlarmEval
+Weather Station
+Evaluates wind above 60 km/h and fires CRITICAL alarm on local MQTT and to local SMS gateway within 1 second of reading receipt.
+Alarm fires before cloud Timestream ingestion completes
+SoilAggregator
+Soil Sensors
+Aggregates 30-minute readings from up to 500 nodes. Publishes district zone averages every hour to Kinesis, reducing cloud ingestion load by 95% compared to raw per-node streams.
+Reduces Kinesis and Lambda costs for dense sensor networks
+LoRaWAN-Bridge
+Weather Stations and Soil Sensors
+Subscribes to ChirpStack MQTT, decodes Base64 LoRaWAN payloads, maps DevEUI to Thing name, publishes flat JSON to IoT Core.
+Eliminates need for separate Network Server VM per district
+NB-IoT-Bridge
+Weed Robots and Soil Sensors (NB-IoT zones)
+Receives NB-IoT uplinks from telecom MQTT broker, maps IMEI to Thing name, normalises payload, publishes to IoT Core.
+Single gateway connector handles all NB-IoT devices in district
+Stream Manager (built-in)
+All devices
+Buffers all telemetry to local disk during WAN outage up to 512 MB. Delivers in timestamp order on reconnect via priority queue (events first, bulk telemetry second).
+Zero data loss for outages lasting up to 24 hours
+OTA-Coordinator
+All devices
+Downloads firmware or ONNX model from S3 presigned URL. Delivers to target device via local serial or BLE. Reports job completion to IoT Jobs on reconnect.
+Single cloud download shared across all district devices of the same type
+
+
+10.  IoT Core Rules Engine — Message Routing
+The AWS IoT Rules Engine evaluates SQL conditions against every arriving MQTT message and routes matching messages to downstream actions simultaneously. All rules use wildcard tenant and district topic segments to handle all tenants from a single rule, while tenant isolation is enforced by the IoT Policy at the connection level.
+Rule Name
+Topic Filter
+Condition
+Actions
+AllTelemIngest
+agri/+/+/+/+/telemetry
+All messages
+Kinesis PutRecord — partition key = topic(2) (tenant_id)
+SprayBatteryLow
+agri/+/+/spray_drone/+/telemetry
+bat_pct < 20
+SNS CRITICAL alert  +  Republish retained cmd/recall to drone
+SprayTankLow
+agri/+/+/spray_drone/+/telemetry
+spray_tank_rem_l < 1.0
+SNS WARNING to farm supervisor — prepare refill
+MSFrameUploadReq
+agri/+/+/ms_drone/+/events/upload-request
+All events
+Lambda GeneratePresignedURL — validates tenant_id on cert tag
+WeedObstacle
+agri/+/+/weed_robot/+/telemetry
+obs_detected = true
+SNS CRITICAL  +  Republish retained cmd/stop to robot
+WeedBatteryLow
+agri/+/+/weed_robot/+/telemetry
+bat_pct < 15
+SNS CRITICAL  +  Republish retained cmd/recall to robot
+SoilMoistureLow
+agri/+/+/soil/+/telemetry
+moisture_pct < 30
+Lambda IrrigationAdvisory — SMS to farmer in regional language
+WeatherExtreme
+agri/+/+/weather/+/telemetry
+wind_spd_kph > 60
+SNS CRITICAL  +  Lambda broadcasts cmd/recall to all active drones in district
+AllUploadReqs
+agri/+/+/+/+/events/upload-request
+All events
+Lambda GeneratePresignedURL (handles all device types, validates tenant)
+MissionComplete
+agri/+/+/+/+/events/mission-complete
+All events
+Lambda triggers Step Functions AgriPredictionPipeline
+
+
+11.  IoT Analytics Pipeline — Kinesis and Lambda
+11.1  Kinesis Data Streams
+Kinesis Data Streams provides durable, ordered buffering between IoT Core and all downstream analytics consumers. The partition key is set to the tenant_id so that all messages from one tenant land on consistent shards, enabling tenant-partitioned consumers.
+Stream
+Source
+Shard Count
+Retention
+Throughput Basis
+agri-drone-stream
+All drone variants — 1 Hz
+2 shards
+24 hours
+50 drones x 450 B x 1 Hz = approx 22 KB/s per shard
+agri-weedbot-stream
+Weed robot telemetry — 5 s interval
+1 shard
+24 hours
+30 robots x 300 B per 5 s = approx 2 KB/s
+agri-weather-stream
+Weather station readings — 15 min
+1 shard
+48 hours
+200 stations x 150 B per 900 s = negligible
+agri-soil-stream
+Soil sensor readings — 30 min
+1 shard
+48 hours
+500 sensors x 200 B per 1800 s = negligible
+agri-events-stream
+All device threshold events
+1 shard
+7 days
+Low frequency — extended retention for audit trail
+11.2  Lambda Processing Functions
+Lambda Function
+Trigger
+Processing Tasks
+Output
+DroneTelemProcessor
+agri-drone-stream Enhanced Fan-Out
+Parse and validate JSON
+Compute eta_empty_min and spray_eta_min
+Enrich with farm_id and crop_type from DynamoDB
+Write to Timestream drone-telemetry table
+Check bat_pct < 20 — publish SNS and recall command
+Timestream  +  SNS  +  IoT Core
+WeedbotTelemProcessor
+agri-weedbot-stream
+Parse telemetry
+Compute weed_density_pm2 rolling average per zone
+Enrich with zone crop_type
+Write to Timestream weedbot-telemetry table
+Obstacle detected — SNS alert and IoT Core stop republish
+Timestream  +  SNS  +  IoT Core
+WeatherSoilProcessor
+agri-weather-stream and agri-soil-stream
+Normalise units
+Write to Timestream weather and soil tables
+moisture_pct < 30 — invoke IrrigationAdvisoryLambda
+Timestream  +  Lambda invoke
+IrrigationAdvisoryLambda
+Direct invoke from WeatherSoilProcessor
+Query Timestream 7-day moisture trend per zone
+Fetch 48-hour rainfall forecast from weather API
+Compute irrigation volume and optimal timing
+Write advisory to IoT Core device server attribute
+Send SMS via Pinpoint in Marathi to farmer
+IoT Core REST API  +  Pinpoint
+GeneratePresignedURL
+IoT Rules Engine upload-request events
+Validate tenant_id cert tag matches payload tenant
+Generate scoped S3 presigned URL (1-hour expiry)
+Publish URL to device cmd/upload-url topic
+MQTT publish to device
+11.3  Amazon Timestream — Time-Series Storage
+Table
+Measure Keys
+Dimensions
+Hot Retention
+Cold Retention
+drone-telemetry
+lat, lon, alt_m, bat_pct, bat_v, spray_tank_rem_l, spray_flow_lph, flight_mode, mission_wp, rssi_dbm
+tenant_id, district, thing_name, farm_id, zone_id, drone_variant
+1 day
+1 year
+weedbot-telemetry
+lat, lon, op_mode, weed_count_session, weed_density_pm2, bat_pct, obs_distance_cm, motor_temp_c, blade_rpm
+tenant_id, district, thing_name, farm_id, zone_id
+1 day
+1 year
+weather-telemetry
+temp_c, humidity_pct, rainfall_mm, wind_spd_kph, wind_dir_deg, solar_wm2, pressure_hpa
+tenant_id, district, thing_name, farm_id
+7 days
+5 years
+soil-telemetry
+moisture_pct, temp_c, ph, nitrogen_mgl, phosphorus_mgl, potassium_mgl, ec_ms_cm
+tenant_id, district, thing_name, farm_id, zone_id, depth_cm
+7 days
+5 years
+
+
+12.  Security Architecture — Multi-Tenant
+Security Domain
+Mechanism
+Multi-Tenant Detail
+Device Authentication
+X.509 mutual TLS — unique certificate per device, signed by fleet CA
+Each certificate carries tenant_id as a principal tag. Fleet CA is shared; policy enforcement is per-certificate.
+Topic Namespace Isolation
+IoT Policy with aws:PrincipalTag/tenant_id condition on all publish and subscribe resources
+Device can only publish and subscribe to topics prefixed with its own tenant_id. Cross-tenant publish is rejected at broker.
+Cross-Tenant Data Prevention
+Kinesis partition key = tenant_id; Timestream dimension tenant_id in all queries
+No Rules Engine rule fans out data across tenant boundaries. Analytics consumers filter by tenant_id on every query.
+S3 Object Isolation
+S3 key prefix = {tenant_id}/... enforced in Lambda that generates presigned URLs
+Lambda validates requesting device certificate tenant_id tag matches the S3 key prefix before issuing the URL. Cross-tenant URL generation is rejected with HTTP 403.
+API Access Control
+Amazon Cognito User Pool per tenant + API Gateway ABAC
+Each tenant has its own Cognito User Pool. JWT claims carry tenant_id and user role. API Gateway Lambda authorizer enforces that API calls only access the caller&apos;s tenant resources.
+OTA Job Isolation
+IoT Jobs target Thing Group per tenant
+OTA jobs target TenantGrp_{tenant_id} groups. A firmware job for Tenant A cannot reach Tenant B devices.
+Data Encryption
+TLS 1.3 in transit; SSE-KMS at rest for S3 and Timestream; DynamoDB encrypted
+Separate KMS key alias per tenant available for regulated tenants requiring key ownership.
+Fleet Security Monitoring
+IoT Device Defender — continuous audit and detect profiles
+Audits: certificate validity, policy over-permissioning, inactive certificates. Detect: abnormal publish rate, sudden GPS position jump, ECL 2 sustained — all tagged with tenant_id for tenant-scoped security dashboards.
+Audit Logging
+AWS CloudTrail + IoT Core access logs + S3 access logs
+All API calls logged with tenant_id in request metadata. Presigned URL usage captured in S3 server access logs per tenant prefix.
+
+
+13.  Complete MQTT Topic Reference — All Device Types
+Topic Pattern
+Direction
+QoS
+Retain
+Device Types
+Purpose
+agri/{tenant}/{district}/{dev_type}/{thing}/telemetry
+D2C
+0
+No
+All
+Primary telemetry — all sensor and status readings
+agri/{tenant}/{district}/{dev_type}/{thing}/events/upload-request
+D2C
+1
+No
+Drones, Weed Robot
+Trigger presigned URL generation for image or video
+agri/{tenant}/{district}/{dev_type}/{thing}/events/frame-analysis
+D2C
+1
+No
+MS Drone
+Per-frame analysis metadata and S3 key
+agri/{tenant}/{district}/{dev_type}/{thing}/events/battery-low
+D2C
+1
+No
+All drones, Weed Robot
+Battery threshold breach event
+agri/{tenant}/{district}/{dev_type}/{thing}/events/obstacle
+D2C
+1
+No
+Weed Robot
+Obstacle detection event
+agri/{tenant}/{district}/{dev_type}/{thing}/events/mission-complete
+D2C
+1
+No
+All drones
+Mission end — triggers prediction pipeline
+agri/{tenant}/{district}/{dev_type}/{thing}/cmd/upload-url
+C2D
+1
+No
+Drones, Weed Robot
+Return presigned S3 PUT URL to device
+agri/{tenant}/{district}/{dev_type}/{thing}/cmd/spray
+C2D
+1
+Yes
+Spray Drone
+Spray on/off and flow rate configuration
+agri/{tenant}/{district}/{dev_type}/{thing}/cmd/camera
+C2D
+1
+Yes
+MS Drone
+Camera on/off, mode, selective zone list
+agri/{tenant}/{district}/{dev_type}/{thing}/cmd/mission
+C2D
+1
+Yes
+All drones
+Direction, altitude, mission waypoint update
+agri/{tenant}/{district}/{dev_type}/{thing}/cmd/recall
+C2D
+1
+Yes
+Drones, Weed Robot
+Return-to-home command
+agri/{tenant}/{district}/{dev_type}/{thing}/cmd/weed
+C2D
+1
+Yes
+Weed Robot
+Weed enable/disable and target bounding box
+agri/{tenant}/{district}/{dev_type}/{thing}/cmd/navigate
+C2D
+1
+No
+Weed Robot
+Row index or heading change
+agri/{tenant}/{district}/{dev_type}/{thing}/rpc/request/+
+C2D
+1
+No
+All
+Two-way RPC: get_status, get_config, get_logs, get_diagnostics
+agri/{tenant}/{district}/{dev_type}/{thing}/rpc/response/+
+D2C
+1
+No
+All
+Two-way RPC response payload from device
+$aws/things/{thing}/shadow/name/{shadow}/update
+Bidirectional
+1
+No
+All
+Device shadow desired and reported state sync
+$aws/things/{thing}/shadow/name/{shadow}/delta
+C2D
+1
+No
+All
+IoT Core notifies device of desired vs reported difference
+$aws/things/{thing}/jobs/notify-next
+C2D
+1
+No
+All
+IoT Jobs OTA firmware update notification
+
+
+14.  IoT Capabilities Matrix — Full Traceability
+This table traces every item from the IOT_Capabilities.xlsx source document to its MQTT key, AWS service, and prediction output.
+Device
+D2C Reading Parameter
+C2D Command
+Edge Processing
+AI Prediction Output
+Spray Drone
+Battery status (bat_pct, bat_v, bat_a, bat_temp_c, bat_cycles)  |  GPS (lat, lon, alt_m, hdg_deg)  |  Weather (wind_spd_kph, temp_c, humidity_pct)  |  Speed (spd_ms)  |  Tank init, remaining, consumed  |  Flow rate (spray_flow_lph)
+Spray on/off (cmd/spray)  |  Change direction and altitude (cmd/mission)  |  Update KML boundary (shadow: mission.wp_url)  |  Drone diagnostics (RPC: get_diagnostics)  |  Recall (cmd/recall)
+bat_eta_min computed locally  |  Weather flyability broadcast to all tenant drones in district
+Server attributes: bat_eta_min, spray_eta_min, flying_safe, flying_risk
+Multispectral Drone
+Camera feed and frames (cam_on, cam_recording, cam_fps, cam_band_active)  |  Frame analysis with boundary (frame-analysis event: analysis_type, boundary_wkt, s3_key)  |  NDVI and NDWI index (computed post-upload)  |  Zone metadata (zone_in_focus, critical_zone)
+Camera on/off (cmd/camera)  |  Set function: Health / Damage / NDVI / NDWI / Yield (shadow: camera-config.function)  |  Selective recording enable (cmd/camera: selective_mode, critical_zone_ids)  |  Update KML (shadow: mission.wp_url)
+Selective zone entry evaluation  |  JPEG thumbnail compression before upload
+NDVI and NDWI rasters on S3  |  Crop health class and stress area  |  Crop damage percentage, area, severity, and estimated value  |  Yield estimate in tonnes per hectare with confidence
+Survey Drone
+GSD cm per pixel  |  Image overlap percentage  |  Images captured  |  Coverage hectares  |  KML flight log S3 key
+Load KML mission (shadow: mission.wp_url)  |  Set GSD and altitude (shadow: survey-config)  |  Recall (cmd/recall)  |  Get diagnostics (RPC: get_diagnostics)
+Not applicable — survey drone connects directly via cellular
+GeoTIFF orthomosaic  |  GPS-tagged JPEG export  |  KML flight log  |  Field area coverage map
+Weather Station
+Temperature  |  Relative humidity  |  Rainfall  |  Wind speed and direction  |  Solar radiation  |  Connectivity type (LoRaWAN / GSM / WiFi)  |  Firmware version, checksum, last updated
+Set data send frequency (shadow: config.sampling_interval_min)  |  Get weather info on demand (RPC: get_weather)  |  Get diagnostics (RPC: get_diagnostics)  |  Set network configuration (shadow: config.connectivity)  |  Firmware update (IoT Jobs OTA)
+Extreme wind alarm fires in under 1 second on local broker  |  Flying condition broadcast to all active drones in tenant district
+Flying condition advisory (flying_safe, flying_risk) published to all drone operators in district via SNS
+Soil Sensor
+Soil moisture  |  Soil temperature  |  Soil pH  |  Nitrogen, phosphorus, potassium (NPK)  |  Electrical conductivity  |  Connectivity type  |  Firmware version, checksum, last updated
+Set data send frequency (shadow: config.sampling_interval_min)  |  Get sensor info on demand (RPC: get_sensor_info)  |  Get diagnostics (RPC: get_diagnostics)  |  Set network configuration (shadow: config.connectivity, sampling_depths_cm)  |  Firmware update (IoT Jobs OTA)
+Zone-level telemetry aggregation (500 nodes → hourly zone averages) reduces Kinesis load by 95%
+Irrigation advisory: optimal volume and timing  |  SMS to farmer in Marathi via Pinpoint  |  Server attribute: irrigation_volume_l, irrigation_time
+Weed Robot
+Camera frame stored flag  |  Weed object detection boundaries (weed_boundary_wkt)  |  Per-object density, height, and count  |  Machine status (op_mode, nav_mode, row_index)  |  Firmware version, checksum, last updated
+Weed on/off (cmd/weed: weed_enable, method)  |  Machine directional changes (cmd/navigate)  |  Get configuration (RPC: get_config)  |  Firmware update (IoT Jobs OTA)  |  Get detailed logs (RPC: get_logs)
+Local ONNX weed detection inference under 100 ms  |  Auto-removal command published on local broker in under 200 ms without WAN
+Weed species identification with confidence  |  Zone density heatmap in DynamoDB  |  Auto-removal C2D command with target bounding box  |  Server attributes: weed_species, weed_density_pm2
+
+— End of Document  Version 2.0 —
+TECHMOLOGICS / EVSTACKS Pvt Ltd  |  AGRI-IOT-AWS-TSD-001  |  Confidential  |  April 2026
